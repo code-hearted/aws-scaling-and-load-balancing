@@ -4,16 +4,7 @@ Build a reusable Amazon Machine Image (AMI), distribute HTTP requests across pri
 
 ## Architecture
 
-```mermaid
-flowchart TD
-    C["Client at approved IPv4 address"] --> ALB["Internet-facing Application Load Balancer"]
-    ALB --> TG["HTTP target group"]
-    ASG["EC2 Auto Scaling group"] -->|registers instances| TG
-    TG --> A["Private LAMP instance in zone A"]
-    TG --> B["Private LAMP instance in zone B"]
-    ALB --> CW["CloudWatch request metric"]
-    CW -->|target tracking| ASG
-```
+![Architecture diagram](docs/architecture.png)
 
 | Project objective | Implementation | How to verify |
 | --- | --- | --- |
