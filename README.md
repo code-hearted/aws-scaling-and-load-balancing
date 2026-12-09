@@ -1,4 +1,4 @@
-# aws-scaling-and-load-balancing
+# Scaling and Load Balancing using iac
 
 Build a reusable Amazon Machine Image (AMI), distribute HTTP requests across private EC2 instances in two Availability Zones, and observe EC2 Auto Scaling respond to a controlled increase in demand. The web page prints the responding instance ID, Region and Availability Zone.
 
