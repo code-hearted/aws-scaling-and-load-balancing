@@ -1,0 +1,29 @@
+#!/bin/bash
+# Runs once on the temporary AMI build instance instance. It installs a simple LAMP stack,
+# checks the page over localhost, cleans the instance and powers off for AMI capture.
+set -Eeuo pipefail
+trap 'echo "LAMP_AMI_BUILD_FAILED at line $LINENO" > /dev/console' ERR
+
+# Apache, PHP 8.5 (served through PHP-FPM) and MariaDB 11.4 from the Amazon Linux 2023 repositories.
+dnf install -y httpd php8.5 php8.5-fpm php8.5-mysqlnd mariadb114-server
+# MariaDB is part of the stack but the page does not use it, so keep it off the network.
+printf '[mysqld]\nskip-networking\n' > /etc/my.cnf.d/local-only.cnf
+
+# The page calls the instance metadata service (IMDSv2) from PHP on each request.
+setsebool -P httpd_can_network_connect 1
+
+echo '${page_b64}' | base64 -d > /var/www/html/index.php
+restorecon -RF /var/www/html
+systemctl enable --now mariadb php-fpm httpd
+
+# The image is only captured if the page answers with the instance details.
+curl --fail --retry 6 --retry-all-errors --max-time 10 http://127.0.0.1/index.php | grep -q '^AZ: '
+
+# Remove the build-time machine identity, cloud-init cache and SSH host keys before capture.
+cloud-init clean --logs
+# AL2023 cloud-init has no --machine-id flag. An empty machine-id is regenerated at first boot.
+truncate -s 0 /etc/machine-id
+rm -f /etc/ssh/ssh_host_*
+sync
+echo "LAMP_AMI_BUILD_READY" > /dev/console
+systemctl poweroff --no-block

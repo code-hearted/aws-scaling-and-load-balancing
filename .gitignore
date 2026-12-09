@@ -1,0 +1,37 @@
+# Terraform working directories and local state
+.terraform/
+*.tfstate
+*.tfstate.*
+terraform.tfstate.d/
+.terraform.tfstate.lock.info
+
+# Local inputs and credentials. Use *.tfvars.example for shareable examples.
+*.tfvars
+*.tfvars.json
+.env
+.env.*
+!.env.example
+.terraformrc
+terraform.rc
+credentials.tfrc.json
+
+# Saved plans. Use tfplan or the .tfplan extension when saving a plan.
+tfplan
+*.tfplan
+tfplan.json
+
+# Crash logs and local overrides
+crash.log
+crash.*.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+
+# Track provider selections in .terraform.lock.hcl.
+
+# Local Python caches
+__pycache__/
+
+
+temp.txt

@@ -1,0 +1,7 @@
+# Replace with the public IPv4 address of your load-test client.
+client_cidr               = "192.0.2.1/32"
+region                    = "eu-west-2"
+create_ami_build_instance = true
+web_ami_id                = null
+# Set to true to debug instances with Session Manager. Adds hourly-billed VPC endpoints.
+enable_ssm = false
