@@ -92,7 +92,7 @@ locals {
 }
 resource "aws_security_group" "alb" {
   name_prefix = "sc-lb-edge-"
-  description = "Operator HTTP access to the ALB"
+  description = "Test client HTTP access to the ALB"
   vpc_id      = aws_vpc.main.id
   tags        = { Name = "sc-lb-alb-sg" }
 }
@@ -102,7 +102,7 @@ resource "aws_security_group" "web" {
   vpc_id      = aws_vpc.main.id
   tags        = { Name = "sc-lb-web-sg" }
 }
-resource "aws_vpc_security_group_ingress_rule" "alb_from_operator" {
+resource "aws_vpc_security_group_ingress_rule" "alb_from_client" {
   security_group_id = aws_security_group.alb.id
   ip_protocol       = "tcp"
   from_port         = 80
