@@ -80,49 +80,230 @@ The launch template sets `http_tokens = "required"` and a response hop limit of 
 
 Web instances run in private subnets with no NAT gateway, and are reached only through the ALB. They don't need outbound internet because everything is baked into the AMI. Leaving NAT out also cuts cost (see [docs/finops.md](docs/finops.md)); that is this project's reasoning. For debugging, `enable_ssm = true` adds Session Manager through VPC interface endpoints for `ssm`, `ssmmessages` and `ec2messages`. AWS says that with PrivateLink you don't need an internet gateway or NAT device, and traffic between the instances and Systems Manager stays on the Amazon network. ([AWS: Systems Manager VPC endpoints](https://docs.aws.amazon.com/systems-manager/latest/userguide/setup-create-vpc.html))
 
+<details>
+<summary>Evidence: web instances have no public IP</summary>
+
+```bash
+aws ec2 describe-instances --filters "Name=tag:aws:autoscaling:groupName,Values=$ASG" \
+  'Name=instance-state-name,Values=running' \
+  --query 'Reservations[].Instances[].[InstanceId,Placement.AvailabilityZone,SubnetId,PublicIpAddress]' --output table
+```
+
+![Both web instances in private subnets with no public IP address](docs/images/03b-web-instances-private-no-public-ip.png)
+
+</details>
+
 ### MariaDB without networking
 
 MariaDB runs with `skip-networking`. MariaDB documents that with this setting the server "will not listen for TCP/IP connections at all", so only local clients over the Unix socket can connect. The page doesn't use a database, so nothing needs network access. Keeping MariaDB installed but closed makes the image a complete LAMP base without an open database port; that choice is this project's reasoning. ([MariaDB: remote client access](https://mariadb.com/docs/server/mariadb-quickstart-guides/mariadb-remote-connection-guide))
 
 ## Results
 
-Screenshots from a live deployment in eu-west-2, in the order the [runbook](docs/runbook.md) produces them. The account ID, public IP address, ARNs and profile names are fully hidden. Instance, AMI, snapshot, VPC and network ACL IDs keep their first few characters so you can tell them apart. The load balancer DNS name keeps its prefix only.
+Screenshots from a live deployment in eu-west-2, in the order the [runbook](docs/runbook.md) produces them. Expand **Commands** under each image to see the Terraform and AWS CLI commands that produced or verified it, and the Terraform resource behind it. The account ID, public IP address, ARNs and profile names are fully hidden. Instance, AMI, snapshot, VPC and network ACL IDs keep their first few characters so you can tell them apart. The load balancer DNS name keeps its prefix only.
 
 **1. The AMI is private and available.** The AMI build passed both checks and the AWS CLI created a private image owned by the account. ([Runbook step 2](docs/runbook.md#create-the-ami))
 
 ![Private AMI in the Available state](docs/images/01-ami-available.png)
 
+<details>
+<summary>Commands: Stage 1: build, gate and capture the AMI</summary>
+
+Defined in [`aws_instance.ami_build`](terraform/ami-build.tf), with the image ID from the [SSM public parameter](terraform/ami-build.tf).
+
+```bash
+terraform -chdir=terraform plan -out=build.tfplan
+terraform -chdir=terraform apply build.tfplan
+
+ID=$(terraform -chdir=terraform output -raw ami_build_instance_id)
+aws ec2 wait instance-stopped --instance-ids "$ID"                                 # gate 1
+aws ec2 get-console-output --instance-id "$ID" --output text | grep LAMP_AMI_BUILD  # gate 2: READY
+
+TAGS='Tags=[{Key=Project,Value=sc-lb},{Key=Environment,Value=demo}]'
+AMI_ID=$(aws ec2 create-image --instance-id "$ID" --name "sc-lb-lamp-ami-$ID" \
+  --tag-specifications "ResourceType=image,$TAGS" "ResourceType=snapshot,$TAGS" \
+  --query ImageId --output text)
+aws ec2 wait image-available --image-ids "$AMI_ID"
+aws ec2 describe-images --owners self --image-ids "$AMI_ID" \
+  --query 'Images[0].{Image:ImageId,State:State,Public:Public,Name:Name}' --output table
+```
+
+Output:
+
+![Stage 1 saved plan and apply: 23 resources added](docs/images/01a-terraform-stage1-plan-apply.png)
+
+</details>
+
 **2. HTTP is open only to one address.** The public network ACL allows port 80 from a single /32, which is the `client_cidr` in `terraform.tfvars`. Return traffic uses the ephemeral port rule. ([Runbook step 3](docs/runbook.md#3-deploy-private-web-instances))
 
 ![Public network ACL inbound rules with HTTP restricted to a /32](docs/images/02-public-nacl-inbound-32.png)
+
+<details>
+<summary>Commands: Stage 2: deploy, then check the network ACL</summary>
+
+Defined in [`aws_network_acl.public`](terraform/security.tf), rule 100 uses `var.client_cidr`.
+
+```bash
+# Point stage 2 at the new AMI, then plan and apply.
+sed -i.bak -e 's/^create_ami_build_instance *=.*/create_ami_build_instance = false/' \
+  -e "s/^web_ami_id *=.*/web_ami_id = \"$AMI_ID\"/" terraform/terraform.tfvars
+terraform -chdir=terraform plan -out=asg-alb.tfplan
+terraform -chdir=terraform apply asg-alb.tfplan
+
+aws ec2 describe-network-acls --filters Name=tag:Name,Values=sc-lb-public-nacl \
+  --query 'NetworkAcls[].Entries[?Egress==`false`].[RuleNumber,PortRange.From,PortRange.To,CidrBlock,RuleAction]' \
+  --output table
+```
+
+Output:
+
+![Stage 2 apply of the saved plan: 8 added, 4 destroyed, with outputs](docs/images/02a-terraform-stage2-apply.png)
+
+</details>
 
 **3. Healthy targets in both Availability Zones.** The ALB target group reports two healthy instances, one in eu-west-2a and one in eu-west-2b. ([Runbook step 3](docs/runbook.md#3-deploy-private-web-instances))
 
 ![Target group with two healthy targets in two zones](docs/images/03-target-group-healthy-both-azs.png)
 
+<details>
+<summary>Commands: Check target health</summary>
+
+Defined in [`aws_lb_target_group.web`](terraform/asg-alb.tf) and [`aws_autoscaling_group.web`](terraform/asg-alb.tf).
+
+```bash
+TG=$(terraform -chdir=terraform output -raw target_group_arn)
+aws elbv2 describe-target-health --target-group-arn "$TG" \
+  --query 'TargetHealthDescriptions[*].[Target.Id,TargetHealth.State]' --output table
+```
+
+Output:
+
+![describe-target-health showing two healthy targets](docs/images/03a-target-health-cli.png)
+
+</details>
+
 **4. Requests spread across instances.** Refreshing the page through the ALB alternates between the two instances and zones. Each page reads its own details from IMDSv2. ([Runbook step 3](docs/runbook.md#3-deploy-private-web-instances))
 
 ![Web page alternating between instances in eu-west-2a and eu-west-2b](docs/images/04-page-different-instance-ids.gif)
+
+<details>
+<summary>Commands: Request the page through the ALB</summary>
+
+Defined in [`web/index.php`](web/index.php), baked into the AMI by the [user data](scripts/ami-build-user-data.sh.tftpl).
+
+```bash
+ALB=$(terraform -chdir=terraform output -raw alb_dns)
+for n in {1..12}; do curl --fail --max-time 5 --silent --show-error "http://$ALB/index.php"; done
+```
+
+Output:
+
+![curl loop responses alternating between two instances and zones](docs/images/04a-curl-loop-cli.png)
+
+</details>
 
 **5. Load test results.** 1,875 requests over eight minutes, none failed, p95 of 88 ms. The two instances added during scale-out started serving traffic before the test ended. ([Runbook step 4](docs/runbook.md#4-stress-test-and-collect-scaling-evidence))
 
 ![Load test JSON results showing requests per instance and zone](docs/images/05-load-test-results.png)
 
+<details>
+<summary>Commands: Run the load test in tmux</summary>
+
+Defined in [`scripts/load-test.py`](scripts/load-test.py), which reads the ALB from Terraform state.
+
+```bash
+tmux new -s loadtest
+python3 scripts/load-test.py load | tee load-results.json
+# Detach with Ctrl+B, then d. Reattach with: tmux attach -t loadtest
+```
+
+</details>
+
 **6. The scale-out alarm fires.** Requests per target rose above the target of 60 for three minutes, so the target tracking `AlarmHigh` alarm went into `In alarm`. ([Runbook step 4](docs/runbook.md#watch-scaling-from-your-normal-shell))
 
 ![Target tracking AlarmHigh alarm graph crossing the threshold of 60](docs/images/06-cloudwatch-alarm-high-firing.png)
+
+<details>
+<summary>Commands: Check the target tracking alarms</summary>
+
+Defined in [`aws_autoscaling_policy.request_count_target_tracking`](terraform/asg-alb.tf), `ALBRequestCountPerTarget` with `target_value = 60`. AWS creates the `AlarmHigh` and `AlarmLow` alarms from this policy..
+
+```bash
+ASG=$(terraform -chdir=terraform output -raw asg_name)
+aws cloudwatch describe-alarms --alarm-name-prefix "TargetTracking-$ASG" \
+  --query 'MetricAlarms[].[AlarmName,StateValue]' --output table
+```
+
+</details>
 
 **7. The Auto Scaling group scales out from two to four.** The scaling activity history shows the alarm triggering the policy and two new instances launching. ([Runbook step 4](docs/runbook.md#watch-scaling-from-your-normal-shell))
 
 ![Auto Scaling activity history showing desired capacity changing from 2 to 4](docs/images/07-asg-scale-out-activity.png)
 
+<details>
+<summary>Commands: Check scaling activity</summary>
+
+Defined in [`aws_autoscaling_group.web`](terraform/asg-alb.tf), `min_size = 2`, `max_size = 4`.
+
+```bash
+aws autoscaling describe-scaling-activities --auto-scaling-group-name "$ASG" --max-items 8 \
+  --query 'Activities[*].[StartTime,StatusCode,Description,Cause]' --output table
+aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names "$ASG" \
+  --query 'AutoScalingGroups[0].{Desired:DesiredCapacity,Min:MinSize,Max:MaxSize,Instances:Instances[*].[InstanceId,LifecycleState]}' \
+  --output json
+```
+
+Output:
+
+![Auto Scaling group at desired 4 with four InService instances](docs/images/07a-asg-at-four-instances-cli.png)
+
+</details>
+
 **8. It scales back in after the cooldown.** With traffic near zero for 15 minutes, `AlarmLow` fires and the group returns to two instances. ([Runbook step 4](docs/runbook.md#cooldown))
 
 ![AlarmLow in ALARM and the group back at two instances](docs/images/08-scale-in-after-cooldown.png)
 
+<details>
+<summary>Commands: Run the cooldown and check scale-in</summary>
+
+Defined in the same target tracking policy, which scales in through its `AlarmLow` alarm.
+
+```bash
+python3 scripts/load-test.py cooldown | tee cooldown-results.json   # inside tmux
+
+aws cloudwatch describe-alarms --alarm-name-prefix "TargetTracking-$ASG" \
+  --query 'MetricAlarms[].[AlarmName,StateValue]' --output table
+aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names "$ASG" \
+  --query 'AutoScalingGroups[0].{Desired:DesiredCapacity,Min:MinSize,Max:MaxSize,Instances:Instances[*].[InstanceId,LifecycleState]}' \
+  --output json
+```
+
+</details>
+
 **9. Teardown leaves nothing behind.** `terraform destroy` removed all 27 resources, then the cleanup loop deregistered the AMI and deleted its snapshot. ([Runbook step 6](docs/runbook.md#6-teardown))
 
 ![Terraform destroy output and the AMI cleanup loop](docs/images/09-teardown-and-ami-cleanup.png)
+
+<details>
+<summary>Commands: Destroy, then remove the AMI</summary>
+
+Defined in everything in [`terraform/`](terraform/). The AMI is outside Terraform, so the loop removes it (see [Create the AMI with the AWS CLI](#create-the-ami-with-the-aws-cli))..
+
+```bash
+aws sts get-caller-identity
+terraform -chdir=terraform plan -destroy -out=remove.tfplan
+terraform -chdir=terraform apply remove.tfplan
+
+for AMI in $(aws ec2 describe-images --owners self --filters Name=tag:Project,Values=sc-lb \
+    --query 'Images[].ImageId' --output text); do
+  SNAPS=$(aws ec2 describe-images --image-ids "$AMI" \
+    --query 'Images[].BlockDeviceMappings[].Ebs.SnapshotId' --output text)
+  echo "Deregistering $AMI (snapshots: $SNAPS)"
+  aws ec2 deregister-image --image-id "$AMI"
+  for S in $SNAPS; do aws ec2 delete-snapshot --snapshot-id "$S"; done
+done
+```
+
+</details>
 
 ## Start here
 

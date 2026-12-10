@@ -332,6 +332,11 @@ Run these after the Auto Scaling group stage apply, from the project root, with 
 aws elbv2 describe-load-balancers --load-balancer-arns "$($TF alb_arn)" \
   --query 'LoadBalancers[].[LoadBalancerName,State.Code,Scheme,DNSName]' --output table
 
+# Public network ACL: expect rule 100 allowing port 80 from your client_cidr /32 only, and a final deny.
+aws ec2 describe-network-acls --filters Name=tag:Name,Values=sc-lb-public-nacl \
+  --query 'NetworkAcls[].Entries[?Egress==`false`].[RuleNumber,PortRange.From,PortRange.To,CidrBlock,RuleAction]' \
+  --output table
+
 # Target group: expect two targets, both "healthy". A new instance shows "initial" for about a minute.
 aws elbv2 describe-target-health --target-group-arn "$($TF target_group_arn)" \
   --query 'TargetHealthDescriptions[].[Target.Id,TargetHealth.State,TargetHealth.Reason]' --output table
