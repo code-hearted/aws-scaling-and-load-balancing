@@ -36,3 +36,4 @@ __pycache__/
 
 temp.txt
 docs/images/2026-12/
+*.json
