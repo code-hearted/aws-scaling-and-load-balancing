@@ -183,21 +183,48 @@ Set `enable_ssm = true` in `terraform/terraform.tfvars` and apply. This attaches
 
 ## 6. Teardown
 
-First confirm the account and region, and copy the exact AMI ID from the deployed tfvars. If the build failed before the Auto Scaling group stage, inspect project-owned images bearing the build instance's unique name. Terraform owns infrastructure. The AWS CLI creates the AMI and its snapshots.
+First confirm the account and region. Then destroy the Terraform-managed infrastructure.
 
 ```bash
 aws sts get-caller-identity
 terraform -chdir=terraform plan -destroy -out=remove.tfplan
 terraform -chdir=terraform apply remove.tfplan
-# Set AMI_ID to the verified private project AMI if using a new shell.
-aws ec2 describe-images --owners self --image-ids "$AMI_ID" \
-  --query 'Images[0].{Name:Name,Tags:Tags,Snapshots:BlockDeviceMappings[*].Ebs.SnapshotId}'
-aws ec2 deregister-image --image-id "$AMI_ID" --delete-associated-snapshots
-aws ec2 describe-snapshots --owner-ids self --filters Name=tag:Project,Values=sc-lb \
-  --query 'Snapshots[*].[SnapshotId,State,VolumeSize]' --output table
 ```
 
-Use a current AWS CLI v2 for `--delete-associated-snapshots`. Check the deletion result for snapshots shared with another AMI or retained under account retention rules. Repeat image cleanup for older project builds after confirming ownership. Keep your state until the destruction plan succeeds.
+### Remove the AMI and its snapshots
+
+`terraform destroy` doesn't remove the AMI. It was created with the AWS CLI, so Terraform doesn't track it, and the AMI and its EBS snapshot keep incurring storage charges until you delete them. First list the project images to confirm what will be removed:
+
+```bash
+aws ec2 describe-images --owners self --filters Name=tag:Project,Values=sc-lb \
+  --query 'Images[].[ImageId,Name,CreationDate]' --output table
+```
+
+Then deregister every AMI tagged `Project=sc-lb` and delete its snapshots. The loop reads each image's snapshot IDs before deregistering it, because they can't be looked up afterwards. Deregistering and deleting can't be undone.
+
+```bash
+for AMI in $(aws ec2 describe-images --owners self --filters Name=tag:Project,Values=sc-lb \
+    --query 'Images[].ImageId' --output text); do
+  SNAPS=$(aws ec2 describe-images --image-ids "$AMI" \
+    --query 'Images[].BlockDeviceMappings[].Ebs.SnapshotId' --output text)
+  echo "Deregistering $AMI (snapshots: $SNAPS)"
+  aws ec2 deregister-image --image-id "$AMI"
+  for S in $SNAPS; do
+    aws ec2 delete-snapshot --snapshot-id "$S"
+  done
+done
+```
+
+Verify that nothing is left. Both commands should return empty tables.
+
+```bash
+aws ec2 describe-images --owners self --filters Name=tag:Project,Values=sc-lb \
+  --query 'Images[].ImageId' --output table
+aws ec2 describe-snapshots --owner-ids self --filters Name=tag:Project,Values=sc-lb \
+  --query 'Snapshots[].[SnapshotId,State,VolumeSize]' --output table
+```
+
+If a snapshot still appears, it may be in use by another AMI or held by a Recycle Bin retention rule. Check it in the EC2 console before deleting it by hand. Keep your Terraform state until the destroy plan succeeds.
 
 ## Verification status of the starter
 
