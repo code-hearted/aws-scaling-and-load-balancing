@@ -31,15 +31,98 @@ An [SVG version](docs/architecture.svg) and an editable [draw.io file](docs/arch
 
 The AMI build instance runs [`scripts/ami-build-user-data.sh.tftpl`](scripts/ami-build-user-data.sh.tftpl) once at first boot. Terraform fills in the page from [`web/index.php`](web/index.php) before launch.
 
-1. **Install the LAMP stack.** `dnf` installs Apache, PHP 8.5 with PHP-FPM, and MariaDB 11.4 from the Amazon Linux 2023 repositories. MariaDB is configured with `skip-networking` because the page doesn't use a database. It stays in the image so the stack is a complete LAMP base.
+1. **Install the LAMP stack.** `dnf` installs Apache, PHP 8.5 with PHP-FPM, and MariaDB 11.4 from the Amazon Linux 2023 repositories. MariaDB is configured with `skip-networking` (see [MariaDB without networking](#mariadb-without-networking)).
 2. **Allow the page to reach instance metadata.** The SELinux boolean `httpd_can_network_connect` lets PHP call the metadata endpoint.
 3. **Install the page and start the services.** Apache, PHP-FPM and MariaDB are enabled, so they also start on every instance launched from the AMI.
-4. **Test before capture.** The script requests the page over localhost and continues only if it returns the instance details. Any failed step writes `LAMP_AMI_BUILD_FAILED` to the EC2 console. Success writes `LAMP_AMI_BUILD_READY`, which the runbook checks for before it creates the image.
+4. **Test before capture.** The script requests the page over localhost and continues only if it returns the instance details. Any failed step writes `LAMP_AMI_BUILD_FAILED` to the EC2 console and leaves the instance running. Only a full success writes `LAMP_AMI_BUILD_READY` and powers the instance off. The runbook captures the image only after [two checks pass](#two-checks-before-capture).
 5. **Clean the instance and power off.** `cloud-init clean --logs`, emptying `/etc/machine-id` and deleting the SSH host keys remove everything that identifies the AMI build instance. Each instance launched from the AMI then gets its own machine ID and host keys, and cloud-init runs fresh on it.
 
 ### How the page finds its instance ID, Region and zone
 
-On every request, `index.php` calls the EC2 instance metadata service (IMDSv2) at `169.254.169.254`. It first sends a `PUT` to `/latest/api/token` for a short-lived session token. Then it reads `instance-id`, `placement/region` and `placement/availability-zone` with that token. The metadata service is a link-local endpoint on the instance itself, so it needs no IAM role, no credentials and no AWS API call, and it works from private subnets without a NAT gateway. The launch template requires IMDSv2 tokens and sets the response hop limit to 1, which works because Apache runs directly on the instance. If the lookup fails, the page returns HTTP 503 so the load balancer marks the target unhealthy.
+On every request, `index.php` calls the EC2 instance metadata service (IMDSv2) at `169.254.169.254`. It first sends a `PUT` to `/latest/api/token` for a short-lived session token. Then it reads `instance-id`, `placement/region` and `placement/availability-zone` with that token. The metadata service is a link-local endpoint on the instance itself, so it needs no IAM role, no credentials and no AWS API call, and it works from private subnets without a NAT gateway. The launch template requires tokens with a hop limit of 1 (see [Require IMDSv2](#require-imdsv2)). If the lookup fails, the page returns HTTP 503 so the load balancer marks the target unhealthy.
+
+## Design decisions
+
+### Scaling on requests per target instead of CPU
+
+The Auto Scaling group uses a target tracking policy on `ALBRequestCountPerTarget` with a target of 60 requests per instance per minute, not on average CPU. The reasons below are each backed by AWS or Microsoft documentation.
+
+- **The target maps directly to per-instance capacity.** For throughput metrics such as ALB request count per target, AWS says the target value represents the optimal average throughput from a single instance for a one-minute period. 60 requests per minute is therefore a statement of how much traffic one web instance should handle. ([AWS: target tracking scaling policies](https://docs.aws.amazon.com/autoscaling/ec2/userguide/as-scaling-target-tracking.html))
+- **It meets AWS's rule for a usable target tracking metric.** The metric must increase or decrease in proportion to the number of instances. Requests per target does: twice the instances means half the requests each. ([AWS: target tracking scaling policies](https://docs.aws.amazon.com/autoscaling/ec2/userguide/as-scaling-target-tracking.html))
+- **It reacts at one-minute resolution without extra configuration.** AWS recommends scaling on metrics available at one-minute or lower intervals. EC2 metrics such as CPU are published every five minutes unless detailed monitoring is turned on, and this project's launch template doesn't turn it on. ([AWS: target tracking scaling policies](https://docs.aws.amazon.com/autoscaling/ec2/userguide/as-scaling-target-tracking.html))
+- **It measures demand, which CPU may not capture.** Microsoft's autoscaling guidance recommends metrics such as requests per second when built-in metrics don't capture the demand that drives scaling. The page here is light (a few metadata lookups), so CPU would likely stay low even while traffic rises. That last point is this project's reasoning, not a documented rule. ([Microsoft: autoscaling best practices](https://learn.microsoft.com/azure/architecture/best-practices/auto-scaling))
+
+**You can combine both metrics.** AWS supports several target tracking policies on one group if each uses a different metric. The group scales out if any policy calls for it and scales in only when all of them agree. Azure autoscale behaves the same way across rules. A CPU policy could be added alongside this one for compute-heavy pages. ([AWS: target tracking scaling policies](https://docs.aws.amazon.com/autoscaling/ec2/userguide/as-scaling-target-tracking.html), [Azure: autoscale best practices](https://learn.microsoft.com/azure/azure-monitor/autoscale/autoscale-best-practices))
+
+**The target of 60 is a teaching value.** It is set low so scaling is visible with the modest load from `scripts/load-test.py`. A production target should come from measured latency and capacity per instance, as described in [docs/architecture.md](docs/architecture.md).
+
+### Prebake a custom AMI
+
+Web instances launch from an AMI that already has Apache, PHP and the page installed, instead of installing them with user data at every launch. AWS says prebaking "can speed up the time to launch and operationalize" an instance, and that bootstrapping large downloads "can slow down deployments and scaling events". The scale-out benefit applies directly here. Any consistency benefit is this project's reasoning, not a quoted claim. ([AWS: prebaking vs. bootstrapping AMIs](https://docs.aws.amazon.com/whitepapers/latest/overview-deployment-options/prebaking-vs.-bootstrapping-amis.html))
+
+### Create the AMI with the AWS CLI
+
+The AMI is created with `aws ec2 create-image` between the two Terraform stages, not as a Terraform resource. This is a project trade-off, not an AWS recommendation: it keeps the build gate visible as runbook steps. The cost is that `terraform destroy` only removes resources Terraform manages, so it leaves the AMI and its snapshot behind. The runbook's teardown has a cleanup loop for them. ([HashiCorp: destroy infrastructure](https://developer.hashicorp.com/terraform/tutorials/docker-get-started/docker-destroy))
+
+### Two checks before capture
+
+The runbook creates the image only when the instance is `stopped` **and** the console log shows `LAMP_AMI_BUILD_READY`. The stopped state alone can't tell a clean finish from a failure. AWS describes console output as buffered and posted around state transitions, and says it "is not continuously updated". So the script waits for the stop first, then retries the console log until the marker appears. ([AWS: instance console output](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instance-console.html))
+
+### Latest AL2023 from the SSM public parameter
+
+The AMI build instance reads its source image from `/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64` instead of a hard-coded AMI ID. AWS says these public parameters ensure "you're using the latest AMIs", and that each one always points to the latest version in a given Region, so the same code works in any Region. ([AWS: find the latest AMI with Parameter Store](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/finding-an-ami-parameter-store.html))
+
+### Require IMDSv2
+
+The launch template sets `http_tokens = "required"` and a response hop limit of 1. AWS recommends enforcing IMDSv2 on all new instances. Its session tokens need a `PUT` first, which AWS says protects against open WAFs, reverse proxies and the vast majority of SSRF vulnerabilities. A hop limit of 1 stops the token leaving the instance. Apache runs on the instance itself, so the page still works. The step-by-step lookup is in [How the page finds its instance ID, Region and zone](#how-the-page-finds-its-instance-id-region-and-zone). ([AWS: transition to IMDSv2](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instance-metadata-transition-to-version-2.html), [AWS Security Blog: IMDSv2 defense in depth](https://aws.amazon.com/blogs/security/defense-in-depth-open-firewalls-reverse-proxies-ssrf-vulnerabilities-ec2-instance-metadata-service/))
+
+### Private instances without NAT
+
+Web instances run in private subnets with no NAT gateway, and are reached only through the ALB. They don't need outbound internet because everything is baked into the AMI. Leaving NAT out also cuts cost (see [docs/finops.md](docs/finops.md)); that is this project's reasoning. For debugging, `enable_ssm = true` adds Session Manager through VPC interface endpoints for `ssm`, `ssmmessages` and `ec2messages`. AWS says that with PrivateLink you don't need an internet gateway or NAT device, and traffic between the instances and Systems Manager stays on the Amazon network. ([AWS: Systems Manager VPC endpoints](https://docs.aws.amazon.com/systems-manager/latest/userguide/setup-create-vpc.html))
+
+### MariaDB without networking
+
+MariaDB runs with `skip-networking`. MariaDB documents that with this setting the server "will not listen for TCP/IP connections at all", so only local clients over the Unix socket can connect. The page doesn't use a database, so nothing needs network access. Keeping MariaDB installed but closed makes the image a complete LAMP base without an open database port; that choice is this project's reasoning. ([MariaDB: remote client access](https://mariadb.com/docs/server/mariadb-quickstart-guides/mariadb-remote-connection-guide))
+
+## Results
+
+Screenshots from a live deployment in eu-west-2, in the order the [runbook](docs/runbook.md) produces them. The account ID, public IP address, ARNs and profile names are fully hidden. Instance, AMI, snapshot, VPC and network ACL IDs keep their first few characters so you can tell them apart. The load balancer DNS name keeps its prefix only.
+
+**1. The AMI is private and available.** The AMI build passed both checks and the AWS CLI created a private image owned by the account. ([Runbook step 2](docs/runbook.md#create-the-ami))
+
+![Private AMI in the Available state](docs/images/01-ami-available.png)
+
+**2. HTTP is open only to one address.** The public network ACL allows port 80 from a single /32, which is the `client_cidr` in `terraform.tfvars`. Return traffic uses the ephemeral port rule. ([Runbook step 3](docs/runbook.md#3-deploy-private-web-instances))
+
+![Public network ACL inbound rules with HTTP restricted to a /32](docs/images/02-public-nacl-inbound-32.png)
+
+**3. Healthy targets in both Availability Zones.** The ALB target group reports two healthy instances, one in eu-west-2a and one in eu-west-2b. ([Runbook step 3](docs/runbook.md#3-deploy-private-web-instances))
+
+![Target group with two healthy targets in two zones](docs/images/03-target-group-healthy-both-azs.png)
+
+**4. Requests spread across instances.** Refreshing the page through the ALB alternates between the two instances and zones. Each page reads its own details from IMDSv2. ([Runbook step 3](docs/runbook.md#3-deploy-private-web-instances))
+
+![Web page alternating between instances in eu-west-2a and eu-west-2b](docs/images/04-page-different-instance-ids.gif)
+
+**5. Load test results.** 1,875 requests over eight minutes, none failed, p95 of 88 ms. The two instances added during scale-out started serving traffic before the test ended. ([Runbook step 4](docs/runbook.md#4-stress-test-and-collect-scaling-evidence))
+
+![Load test JSON results showing requests per instance and zone](docs/images/05-load-test-results.png)
+
+**6. The scale-out alarm fires.** Requests per target rose above the target of 60 for three minutes, so the target tracking `AlarmHigh` alarm went into `In alarm`. ([Runbook step 4](docs/runbook.md#watch-scaling-from-your-normal-shell))
+
+![Target tracking AlarmHigh alarm graph crossing the threshold of 60](docs/images/06-cloudwatch-alarm-high-firing.png)
+
+**7. The Auto Scaling group scales out from two to four.** The scaling activity history shows the alarm triggering the policy and two new instances launching. ([Runbook step 4](docs/runbook.md#watch-scaling-from-your-normal-shell))
+
+![Auto Scaling activity history showing desired capacity changing from 2 to 4](docs/images/07-asg-scale-out-activity.png)
+
+**8. It scales back in after the cooldown.** With traffic near zero for 15 minutes, `AlarmLow` fires and the group returns to two instances. ([Runbook step 4](docs/runbook.md#cooldown))
+
+![AlarmLow in ALARM and the group back at two instances](docs/images/08-scale-in-after-cooldown.png)
+
+**9. Teardown leaves nothing behind.** `terraform destroy` removed all 27 resources, then the cleanup loop deregistered the AMI and deleted its snapshot. ([Runbook step 6](docs/runbook.md#6-teardown))
+
+![Terraform destroy output and the AMI cleanup loop](docs/images/09-teardown-and-ami-cleanup.png)
 
 ## Start here
 

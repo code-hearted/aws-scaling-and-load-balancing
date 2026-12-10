@@ -1,0 +1,15 @@
+{
+  "profile": "load",
+  "started_utc": "2026-12-10T12:04:18.251561+00:00",
+  "elapsed_seconds": 480.0,
+  "successful_requests": 1875,
+  "failed_requests": 0,
+  "successful_p95_ms": 87.87,
+  "by_instance_and_az": {
+    "i-0863b1ad9f4f344a8 eu-west-2a": 815,
+    "i-01e494cf0d7a5b479 eu-west-2b": 814,
+    "i-0541b9af7fb9be5c1 eu-west-2a": 132,
+    "i-059a0046d8cbe386c eu-west-2b": 114
+  },
+  "errors": {}
+}
