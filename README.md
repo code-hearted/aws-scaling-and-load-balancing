@@ -48,9 +48,10 @@ The numbers on the diagram match these steps:
 5. An EC2 Auto Scaling group runs two to four web servers in private subnets, balanced evenly across both zones: one per zone at two instances, two per zone at four. Each page reads its instance ID, Region and zone from IMDSv2.
 6. CloudWatch drives a target tracking policy on ALB requests per target. CloudWatch alarms flag slow or unhealthy targets.
 
-Not shown: an optional `enable_ssm` setting adds Session Manager through VPC interface endpoints, for debugging private instances without a NAT gateway. It's in the code and covered by a mocked Terraform test, but wasn't deployed in this run.
+> [!NOTE]
+> **Not shown:** an optional `enable_ssm` setting adds Session Manager through VPC interface endpoints, for debugging private instances without a NAT gateway. It's in the code and covered by a mocked Terraform test, but wasn't deployed in this run.
 
-An [SVG version](docs/architecture.svg) and an editable [draw.io file](docs/architecture.drawio) are in `docs/`. The diagram uses the official AWS Architecture Icons.
+An [SVG version](docs/images/architecture.svg) and an editable [draw.io file](docs/images/architecture.drawio) are in `docs/images/`. The diagram uses the official AWS Architecture Icons.
 
 | Objective | How it's built | How to verify |
 | --- | --- | --- |
@@ -59,7 +60,7 @@ An [SVG version](docs/architecture.svg) and an editable [draw.io file](docs/arch
 | Scale private instances | Launch template with the custom AMI. The group starts at two and caps at four. | Instances sit in private subnets with no public IP, and the scaling activity history shows launches. |
 | Monitor performance | CloudWatch alarms on response time (`sc-lb-alb-slow-targets`) and unhealthy targets (`sc-lb-alb-unhealthy-targets`). Target tracking creates its own `AlarmHigh` (scale out) and `AlarmLow` (scale in) alarms. | Alarm history, request count per target and in-service capacity over the test. |
 | Stress-test scaling | `scripts/load-test.py` sends web requests to the ALB, up to four a second, for eight minutes. | Before, during and recovery observations in the runbook. |
-| Explain the cost | Instance-hours, ALB usage, public IPv4, storage and monitoring, worked through in [docs/finops.md](docs/finops.md). | In Cost Explorer, filter by the `Project=sc-lb` tag and the test dates, and compare the result with the estimate. Activate the tag as a cost allocation tag first. |
+| Explain the cost | Instance-hours, ALB usage, public IPv4, storage and monitoring, worked through in [cost analysis (FinOps)](docs/cost-analysis.md). | In Cost Explorer, filter by the `Project=sc-lb` tag and the test dates, and compare the result with the estimate. Activate the tag as a cost allocation tag first. |
 
 ## How the AMI build works
 
@@ -88,7 +89,8 @@ Target tracking on `ALBRequestCountPerTarget`, with a target of 60 requests per 
 
 **Both can work together.** A group can have several target tracking policies on different metrics. It scales out if any asks and scales in only when all agree, so a CPU policy can be added for compute-heavy pages.
 
-**60 is set low for the demo**, so the load test can trigger scaling. In production, set it from load testing ([docs/architecture.md](docs/architecture.md)).
+> [!NOTE]
+> **60 is set low for the demo**, so the load test can trigger scaling. In production, set it from load testing ([docs/architecture.md](docs/architecture.md)).
 
 ### Prebake a custom AMI
 
@@ -112,7 +114,7 @@ The launch template sets `http_tokens = "required"` and a response hop limit of 
 
 ### Private instances without NAT
 
-Web servers sit in private subnets with no NAT gateway, reachable only through the ALB. Everything they need is baked into the AMI, so they need no outbound internet, and dropping NAT cuts cost (see [docs/finops.md](docs/finops.md)). This run needed no shell access. For future debugging, an optional `enable_ssm = true` setting adds Session Manager through VPC interface endpoints, with no NAT needed. It wasn't enabled in this run.
+Web servers sit in private subnets with no NAT gateway, reachable only through the ALB. Everything they need is baked into the AMI, so they need no outbound internet, and dropping NAT cuts cost (see [cost analysis (FinOps)](docs/cost-analysis.md)). This run needed no shell access. For future debugging, an optional `enable_ssm = true` setting adds Session Manager through VPC interface endpoints, with no NAT needed. It wasn't enabled in this run.
 
 ### MariaDB without networking
 
@@ -364,7 +366,10 @@ done
 
 ## Run it yourself
 
-**Prerequisites:** an AWS account with an admin role profile, Terraform 1.9+, AWS CLI v2, Python 3.9+ and Bash. It creates billable resources, so tear it down when you finish.
+**Prerequisites:** an AWS account with an admin role profile, Terraform 1.9+, AWS CLI v2, Python 3.9+ and Bash.
+
+> [!WARNING]
+> This creates billable resources, so tear it down when you finish. `terraform destroy` leaves the AMI and its snapshot, so finish with the cleanup loop in the runbook.
 
 ```bash
 # Stage 1: build the AMI source instance (set client_cidr to your IP /32 first)
@@ -382,4 +387,4 @@ python3 scripts/load-test.py load | tee load-results.json
 terraform -chdir=terraform plan -destroy -out=remove.tfplan && terraform -chdir=terraform apply remove.tfplan
 ```
 
-`terraform destroy` leaves the AMI and its snapshot, so finish with the cleanup loop in the runbook. Full steps, checks and troubleshooting: [docs/runbook.md](docs/runbook.md).
+Full steps, checks and troubleshooting: [docs/runbook.md](docs/runbook.md).
