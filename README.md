@@ -1,4 +1,4 @@
-# aws-scaling-and-load-balancing
+# AWS Scaling and Load Balancing
 
 Highly available web tier on AWS, built with Terraform and the AWS CLI. Bake a custom AMI, run it across two Availability Zones behind an Application Load Balancer, and watch EC2 Auto Scaling react to real traffic. Every page shows which instance, Region and zone answered.
 
