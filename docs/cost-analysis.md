@@ -1,15 +1,21 @@
 # Cost analysis (FinOps)
 
-The full build, load test and teardown cost about **$0.12** at on-demand rates, or **$0.06 per 1,000 successful requests**. Prices are eu-west-2 (London) on-demand rates in USD, from the AWS Price List API (10 December 2026), with EC2 rates checked against the AWS Pricing Calculator.
+Estimated cost of the real deployment: building the AMI, running the stack, load testing it and tearing it down. Prices are on-demand rates for eu-west-2 (London) in USD, from the AWS Pricing Calculator.
 
-| Measure | Result |
+| Measure | Estimated cost |
 | --- | --- |
-| This run, without free tier | ~$0.12 |
-| This run, legacy free tier (account created before 15 July 2025) | ~$0.03 |
-| This run, newer account with credits | $0.00 out of pocket |
+| Full run, build to teardown | ~$0.12 |
+| Per 1,000 successful requests through the ALB (whole stack cost, including the Auto Scaling group) | ~$0.06 |
 | Same stack left running for a month | ~$47 at 2 instances, ~$67 at 4 |
 
-**Key terms:** *on-demand* is pay per second with no commitment. An *LCU* is how ALB traffic is billed on top of the hourly rate. *Unit cost* is spend per 1,000 successful requests. A *cost allocation tag* (`Project = sc-lb`) lets billing tools filter by project.
+The run was deployed on a Free Tier account, so the actual bill was lower than these on-demand estimates.
+
+> [!NOTE]
+> **Key terms**
+> - **On-demand:** pay per second, with no commitment.
+> - **LCU (Load Balancer Capacity Unit):** how ALB traffic is billed, on top of the hourly rate.
+> - **Unit cost:** spend per 1,000 successful requests.
+> - **Cost allocation tag:** a tag (`Project = sc-lb`) that lets billing tools filter cost by project.
 
 ## Cost breakdown
 
@@ -17,9 +23,10 @@ About 1.5 hours of stack time, an 8-minute load test and two extra instances for
 
 | Cost driver | Usage | Rate | Cost |
 | --- | --- | --- | --- |
-| Web instances (t3.micro) | 3.6 instance-hours | $0.0118/h | $0.042 |
+| Web instances (t3.micro) | 2 × 1.5 h + 2 extra × 0.3 h = 3.6 instance-hours | $0.0118/h | $0.042 |
 | Application Load Balancer | 1.5 h, under 0.2 LCU | $0.02646/h + $0.0084/LCU-h | $0.042 |
-| Public IPv4 | ALB 2 × 1.5 h, build instance 0.5 h | $0.005/h | $0.018 |
+| ALB public IPv4 | 1 per zone, 2 × 1.5 h | $0.005/h | $0.015 |
+| Build instance public IPv4 | 1 auto-assigned address × 0.5 h | $0.005/h | $0.003 |
 | AMI build instance (t3.small) | 0.5 h | $0.0236/h | $0.012 |
 | gp3 volumes and AMI snapshot | 12 GiB per instance, snapshot for ~2 h | $0.0928 and $0.053 per GB-month | $0.007 |
 | CloudWatch alarms, Auto Scaling, data transfer | 4 alarms, 2 group metrics, a few MB | Free allowance or no charge | $0.00 |
@@ -46,4 +53,5 @@ Add about $6 a month for each LCU of steady traffic. The ALB and its IPs cost ab
 - **Remove what isn't serving.** The build instance was removed after the AMI was captured, and the AMI and snapshot were removed at teardown.
 - **Small instances.** t3.micro handled the test, which exercised the scaling policy, not maximum throughput.
 
-**Checking the real bill:** activate the `Project` cost allocation tag before deploying, then filter Cost Explorer by `Project = sc-lb` and the deployment date. Actual spend for this run wasn't captured and will be added after the next rebuild.
+> [!TIP]
+> **Checking the real bill:** Activate the `Project` cost allocation tag before deploying, then filter Cost Explorer by `Project = sc-lb` and the deployment date. Actual spend for this run wasn't captured and will be added after the next rebuild.
