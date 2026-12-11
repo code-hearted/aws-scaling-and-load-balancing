@@ -1,3 +1,5 @@
+![AWS Scaling and Load Balancing banner: users reach an Application Load Balancer that spreads traffic across EC2 web servers in two private Availability Zones, with CloudWatch scaling on 60 requests per target, built with Terraform](docs/images/banner.png)
+
 # AWS Scaling and Load Balancing
 
 Highly available web tier on AWS, built with Terraform and the AWS CLI. Bake a custom AMI, run it across two Availability Zones behind an Application Load Balancer, and watch EC2 Auto Scaling react to real traffic. Every page shows which instance, Region and zone answered.
@@ -64,61 +66,26 @@ An [SVG version](docs/images/architecture.svg) and an editable [draw.io file](do
 
 ## How the AMI build works
 
-The build instance runs [`scripts/ami-build-user-data.sh.tftpl`](scripts/ami-build-user-data.sh.tftpl) once at first boot. Terraform injects the page from [`web/index.php`](web/index.php) before launch.
+1. A temporary build instance installs Apache, PHP 8.5 and MariaDB 11.4, then tests the page over localhost.
+2. If the test passes, it clears its identity and powers off. The AMI is captured only when the instance is stopped **and** its system log shows `LAMP_AMI_BUILD_READY`.
+3. Web instances launch from that AMI and read their instance ID, Region and zone from IMDSv2 on every request.
 
-1. **Install the LAMP stack.** `dnf` installs Apache, PHP 8.5 with PHP-FPM, and MariaDB 11.4 from the Amazon Linux 2023 repos. MariaDB runs with `skip-networking` (see [MariaDB without networking](#mariadb-without-networking)).
-2. **Allow metadata calls.** The SELinux boolean `httpd_can_network_connect` lets PHP reach the metadata endpoint.
-3. **Install the page and enable services.** Apache, PHP-FPM and MariaDB start on every instance launched from the AMI.
-4. **Test before capture.** The script requests the page over localhost. The markers go to the EC2 system log (console output), which you read with `aws ec2 get-console-output` or **Actions > Monitor and troubleshoot > Get system log** in the console. They aren't written to a file on the instance. A failure prints `LAMP_AMI_BUILD_FAILED at line N` and leaves the instance running. Success prints `LAMP_AMI_BUILD_READY` and powers off. The image is captured only after [two checks pass](#two-checks-before-capture).
-5. **Clean up and power off.** cloud-init is the tool that runs first-boot setup on EC2, including user data, SSH host keys and the hostname. It records that it has run, so it skips that setup on later boots. `cloud-init clean --logs` clears that record and its logs. Emptying `/etc/machine-id` and deleting the SSH host keys remove the rest of the build instance's identity. Each new instance gets its own machine ID and host keys, and cloud-init runs fresh. Finally, `systemctl poweroff --no-block` shuts the OS down, and because `instance_initiated_shutdown_behavior = "stop"`, AWS stops the instance rather than terminating it.
-
-### How the page finds its instance ID, Region and zone
-
-On each request, `index.php` calls the instance metadata service (IMDSv2) at `169.254.169.254`. It sends a `PUT` to `/latest/api/token` for a short-lived token, then reads `instance-id`, `placement/region` and `placement/availability-zone` with it. The endpoint is link-local, so there's no IAM role, no credentials and no AWS API call, and it works from private subnets without NAT. The launch template requires tokens with a hop limit of 1 (see [Require IMDSv2](#require-imdsv2)). If the lookup fails, the page returns HTTP 503 and the ALB marks the target unhealthy.
+Full build steps: [docs/architecture.md](docs/architecture.md#ami-build).
 
 ## Design decisions
 
-### Scale on requests per target, not CPU
+- **Scale on requests per target, not CPU.** It measures demand directly with one-minute data. The target of 60 is set low so the demo triggers scaling.
+- **Prebake a custom AMI.** Instances launch faster and identically, so scale-out is quicker.
+- **Create the AMI with the AWS CLI.** Keeps the build checks visible. The trade-off is a cleanup loop after `terraform destroy`.
+- **Two checks before capture.** Instance stopped and `LAMP_AMI_BUILD_READY` in the system log.
+- **Latest AL2023 from the SSM public parameter.** No hard-coded AMI ID, and works in any Region.
+- **Require IMDSv2.** Tokens required, hop limit 1.
+- **Private instances without NAT.** Everything is baked into the AMI, so no outbound internet and lower cost.
+- **MariaDB without networking.** Port 3306 is closed.
 
-Target tracking on `ALBRequestCountPerTarget`, with a target of 60 requests per instance per minute.
+The reasoning behind each decision is in [docs/architecture.md](docs/architecture.md#design-decisions).
 
-- **Maps to capacity.** 60 is how much traffic one web server should handle each minute.
-- **Scales in proportion.** Twice the instances means half the requests each, which is what target tracking needs.
-- **One-minute data.** ALB metrics arrive every minute. EC2 CPU arrives every five minutes without detailed monitoring, which isn't enabled here.
-- **Measures demand.** The page is light, so real traffic barely moves CPU. CPU only climbs under a synthetic CPU stress test (such as `stress-ng`), which tests the server rather than user demand.
-
-**Both can work together.** A group can have several target tracking policies on different metrics. It scales out if any asks and scales in only when all agree, so a CPU policy can be added for compute-heavy pages.
-
-> [!NOTE]
-> **60 is set low for the demo**, so the load test can trigger scaling. In production, set it from load testing ([docs/architecture.md](docs/architecture.md)).
-
-### Prebake a custom AMI
-
-Web instances launch with Apache, PHP and the page already installed, instead of installing them at every launch. New instances start faster, so scale-out is quicker, and every instance runs the same tested build.
-
-### Create the AMI with the AWS CLI
-
-`aws ec2 create-image` runs between the two Terraform stages, not as a Terraform resource. This keeps the build checks visible in the runbook. The trade-off is that `terraform destroy` leaves the AMI and its snapshot behind, so after the destroy you run a `for` loop that deregisters the AMI and deletes its snapshot ([runbook step 6](docs/runbook.md#remove-the-ami-and-its-snapshots)).
-
-### Two checks before capture
-
-The image is captured only when the instance is `stopped` **and** the system log shows `LAMP_AMI_BUILD_READY`. A stopped instance alone doesn't prove the build passed. The system log can lag behind the shutdown, so you wait for the stop with `aws ec2 wait instance-stopped`, then check the log again until the marker appears. [`scripts/create-ami.sh`](scripts/create-ami.sh) does both automatically, retrying the log every 15 seconds for up to 10 minutes.
-
-### Latest AL2023 from the SSM public parameter
-
-The build instance reads its base image from `/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64`, not a hard-coded AMI ID. It always gets the latest Amazon Linux 2023 image, and the same code works in any Region.
-
-### Require IMDSv2
-
-The launch template sets `http_tokens = "required"` and a response hop limit of 1. IMDSv2 needs a session token from a `PUT` request first, which blocks most SSRF and open-proxy attacks on instance metadata. Hop limit 1 keeps the token on the instance. Apache runs on the instance itself, so the page still works.
-
-### Private instances without NAT
-
-Web servers sit in private subnets with no NAT gateway, reachable only through the ALB. Everything they need is baked into the AMI, so they need no outbound internet, and dropping NAT cuts cost (see [cost analysis (FinOps)](docs/cost-analysis.md)). This run needed no shell access. For future debugging, an optional `enable_ssm = true` setting adds Session Manager through VPC interface endpoints, with no NAT needed. It wasn't enabled in this run.
-
-### MariaDB without networking
-
-MariaDB runs with `skip-networking`, so it doesn't listen on port 3306 and only local clients on the Unix socket can connect. The page uses no database, so nothing needs network access. The image stays a complete LAMP base without an open database port.
+Access, permissions, controls and known gaps are summarised in [docs/security.md](docs/security.md). Metrics, alarms and the CloudWatch dashboard are in [docs/monitoring.md](docs/monitoring.md). Every test, with its pass criteria and evidence, is in [docs/testing.md](docs/testing.md). Errors hit during the build and how they were fixed are in [docs/troubleshooting.md](docs/troubleshooting.md).
 
 ## Results
 
@@ -248,7 +215,7 @@ Output:
 
 ### 5. Load test completed with no failures
 
-The test sent 1,875 requests over eight minutes. None failed, and p95 latency was 88 ms. The two instances added during scale-out started serving traffic before the test ended. ([Runbook step 4](docs/runbook.md#4-stress-test-and-collect-scaling-evidence))
+The test sent 1,875 requests over eight minutes. None failed, and p95 latency was 87 ms. The two instances added during scale-out started serving traffic before the test ended. ([Runbook step 4](docs/runbook.md#4-stress-test-and-collect-scaling-evidence))
 
 ![Load test JSON results showing requests per instance and zone](docs/images/05-load-test-results.png)
 
