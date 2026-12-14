@@ -52,6 +52,3 @@ Add about $6 a month for each LCU of steady traffic. The ALB and its IPs cost ab
 - **Scale on demand.** Target tracking ran two extra instances only for about 15 minutes, while the load test needed them.
 - **Remove what isn't serving.** The build instance was removed after the AMI was captured, and the AMI and snapshot were removed at teardown.
 - **Small instances.** t3.micro handled the test, which exercised the scaling policy, not maximum throughput.
-
-> [!TIP]
-> **Checking the real bill:** Activate the `Project` cost allocation tag before deploying, then filter Cost Explorer by `Project = sc-lb` and the deployment date. Actual spend for this run wasn't captured and will be added after the next rebuild.

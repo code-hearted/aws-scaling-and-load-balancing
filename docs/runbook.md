@@ -109,6 +109,7 @@ terraform -chdir=terraform apply asg-alb.tfplan
 ALB=$(terraform -chdir=terraform output -raw alb_dns)
 ASG=$(terraform -chdir=terraform output -raw asg_name)
 TG=$(terraform -chdir=terraform output -raw target_group_arn)
+terraform -chdir=terraform output -raw dashboard_url   # CloudWatch dashboard link for step 4
 aws elbv2 describe-target-health --target-group-arn "$TG" \
   --query 'TargetHealthDescriptions[*].[Target.Id,TargetHealth.State]' --output table
 aws ec2 describe-instances --filters "Name=tag:aws:autoscaling:groupName,Values=$ASG" \
@@ -178,6 +179,10 @@ watch -n 60 "aws autoscaling describe-auto-scaling-groups --auto-scaling-group-n
   --query 'AutoScalingGroups[0].Instances[*].[InstanceId,AvailabilityZone,LifecycleState]' --output table"
 ```
 
+To see the same history in the console, open **EC2 > Auto Scaling groups**, select the `sc-lb-web-asg-…` group and open the **Activity** tab. **Activity history** lists each launch and termination with its status and cause. The **Instance management** tab shows the instances and their lifecycle state, and **EC2 > Instances** shows the new ones as "Initializing" until their status checks pass.
+
+Keep the CloudWatch dashboard (`sc-lb-dashboard`) open while the test runs. Requests per target should cross the 60 line and capacity should step from 2 to 4. Take a screenshot once both are visible and save it as `docs/images/10-cloudwatch-dashboard.png`. What each widget shows is in [monitoring.md](monitoring.md).
+
 Evidence: [Results 5 to 7](../README.md#results), the load test output, the `AlarmHigh` graph and the scale-out activity.
 
 ### Cooldown
@@ -190,7 +195,7 @@ python3 scripts/load-test.py cooldown | tee cooldown-results.json
 
 When the cooldown finishes, type `exit` in the session to close it.
 
-The cooldown sends at most one request every ten seconds for twenty minutes. Look for an increase above two instances during load and a return toward two during recovery. CloudWatch evaluation windows, launch time and warmup affect timing. If a transition takes longer, inspect the scaling activity and alarm history. In CloudWatch, graph ALB `RequestCountPerTarget` with the **Sum** statistic over one minute, alongside ASG `GroupInServiceInstances`. In the Auto Scaling policy view, inspect the AWS-managed target-tracking alarms. The two named monitoring alarms can stay OK during a successful test.
+The cooldown sends at most one request every ten seconds for twenty minutes. Look for an increase above two instances during load and a return toward two during recovery. CloudWatch evaluation windows, launch time and warmup affect timing. If a transition takes longer, inspect the scaling activity and alarm history. The dashboard shows ALB `RequestCountPerTarget` (**Sum** over one minute) alongside ASG `GroupInServiceInstances`. In the Auto Scaling policy view, inspect the AWS-managed target-tracking alarms. The two named monitoring alarms can stay OK during a successful test.
 
 | Phase | Record from your deployment |
 | --- | --- |
@@ -244,7 +249,7 @@ aws ec2 get-console-output --instance-id i-xxxxxxxxxxxxxxxxx --latest --output t
 
 ### Optional Session Manager access
 
-Set `enable_ssm = true` in `terraform/terraform.tfvars` and apply. This attaches an instance profile with `AmazonSSMManagedInstanceCore` to the AMI build instance and the launch template. The private web instances have no NAT gateway, so the same setting also creates interface endpoints for `ssm`, `ssmmessages` and `ec2messages`, with the security group and network ACL rules they need. Those endpoints are billed per hour in each zone, so set it back to `false` when you finish debugging. Running instances pick up the profile only after an instance refresh, which the launch template change starts automatically.
+Not used in the documented run, which needed no shell access. The setting is in the code and covered by a mocked test, but it hasn't been tested live. Set `enable_ssm = true` in `terraform/terraform.tfvars` and apply. This attaches an instance profile with `AmazonSSMManagedInstanceCore` to the AMI build instance and the launch template. The private web instances have no NAT gateway, so the same setting also creates interface endpoints for `ssm`, `ssmmessages` and `ec2messages`, with the security group and network ACL rules they need. Those endpoints are billed per hour in each zone, so set it back to `false` when you finish debugging. Running instances pick up the profile only after an instance refresh, which the launch template change starts automatically.
 
 ## 6. Teardown
 
@@ -280,18 +285,22 @@ for AMI in $(aws ec2 describe-images --owners self --filters Name=tag:Project,Va
 done
 ```
 
-Verify that nothing is left. Both commands should return empty tables.
+Verify that nothing is left. All three commands should return empty results.
 
 ```bash
 aws ec2 describe-images --owners self --filters Name=tag:Project,Values=sc-lb \
   --query 'Images[].ImageId' --output table
 aws ec2 describe-snapshots --owner-ids self --filters Name=tag:Project,Values=sc-lb \
   --query 'Snapshots[].[SnapshotId,State,VolumeSize]' --output table
+aws cloudwatch list-dashboards --dashboard-name-prefix sc-lb \
+  --query 'DashboardEntries[].DashboardName' --output table
 ```
 
 If a snapshot still appears, it may be in use by another AMI or held by a Recycle Bin retention rule. Check it in the EC2 console before deleting it by hand. Keep your Terraform state until the destroy plan succeeds.
 
 Evidence: [Results 9](../README.md#results), the destroy output and the AMI cleanup.
+
+The next day, check the actual spend in Cost Explorer as described in [cost-analysis.md](cost-analysis.md).
 
 ## Verification status of the starter
 
